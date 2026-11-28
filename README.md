@@ -17,7 +17,7 @@ Projeto final da disciplina **Sistemas Embarcados e Prototipação** (Prof. Emma
 - dispara **alarme de arrombamento** se o sensor de inclinação for acionado com a trava fechada;
 - monitora a **temperatura** (NTC 10k) e liga a ventilação (relé) e o alarme se passar de 45 °C;
 - detecta **luz acesa** na sala com um LDR (presença);
-- envia telemetria e eventos por Wi-Fi/MQTT para o **ThingsBoard** (painel, alarmes e comandos) e para o **Node-RED**, que grava o histórico em **SQLite** para consulta e visualização no [PREENCHER: Grafana ou Metabase].
+- envia telemetria e eventos por Wi-Fi/MQTT para o **ThingsBoard** (painel, alarmes e comandos) e para o **Node-RED**, que grava o histórico em **SQLite** para consulta e visualização no Grafana.
 
 Se o Wi-Fi cair, a fechadura continua funcionando normalmente (teclado e Bluetooth) e a conexão volta sozinha.
 
