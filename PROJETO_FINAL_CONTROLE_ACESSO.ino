@@ -14,7 +14,7 @@
    - Botão que simula o sensor de inclinação (SW-200D), lido por interrupção:
      se for acionado com a trava fechada (porta/caixa mexida), dispara o alarme
      de arrombamento.
-   - NTC 10k mede a temperatura: acima do limite liga o relé (ventilação) e alarma.
+   - NTC 10k mede a temperatura: acima do limite liga a ventilação (simulado pelo LED amarelo) e alarma.
    - LDR detecta luz acesa na sala (presença).
    - Bluetooth Classic para operar sem internet (destravar, trancar, trocar senha
      e consultar status).
@@ -33,14 +33,13 @@
     (qualquer outra coisa responde ERRO COMANDO)
 
   Arduino IDE: placa "ESP32 Dev Module"
-  Bibliotecas: Keypad, ESP32Servo e PubSubClient.
+  Bibliotecas: Keypad e PubSubClient.
 */
 
 #include <WiFi.h>
 #include <PubSubClient.h>
 #include <Preferences.h>
 #include <Keypad.h>
-#include <ESP32Servo.h>
 #include <BluetoothSerial.h>
 
 // ===========================================================================
@@ -66,14 +65,14 @@ const char *SENHA_PADRAO = "1234";                // só vale até alguém troca
 // ===========================================================================
 // PINOS
 // ===========================================================================
-byte pinosLinhas[4]  = {13, 16, 27, 26};          // linhas do teclado (saídas)
+byte pinosLinhas[4]  = {13, 14, 27, 26};          // linhas do teclado (saídas)
 byte pinosColunas[4] = {25, 33, 18, 19};          // colunas do teclado (entradas com pull-up)
 
 const int PIN_INCLINACAO = 32;   // botão (simula o SW-200D), entrada digital com interrupção
 const int PIN_SERVO      = 23;   // saída PWM (trava)
 const int PIN_LED        = 4;    // saída PWM (sinalização)
 const int PIN_BUZZER     = 21;   // saída PWM (tons do alarme)
-const int PIN_RELE       = 22;   // saída digital (ventilação)
+const int PIN_VENT       = 22;   // saída digital (ventilação)
 const int PIN_NTC        = 34;   // entrada analógica ADC1
 const int PIN_LDR        = 35;   // entrada analógica ADC1 (ADC1 funciona junto com o Wi-Fi)
 
@@ -111,15 +110,29 @@ const unsigned long INTERVALO_TELEMETRIA_MS = 5000;
 const unsigned long INTERVALO_WIFI_MS = 10000;
 const unsigned long INTERVALO_MQTT_MS = 5000;
 
+// Frequências dos sons (Hz).
+const int FREQ_TECLA = 2700;
+const int FREQ_ACERTO = 3300;          // senha certa: mais agudo
+const int FREQ_ERRO = 2000;            // senha errada: mais grave
+const int FREQ_SUPERAQUECIMENTO = 2700;
+const int FREQ_SIRENE_A = 2400;        // sirene de arrombamento alterna entre A e B
+const int FREQ_SIRENE_B = 3000;
+
 // Brilho do LED (0 a 255) e canais PWM
 const int BRILHO_TRANCADO = 40;
 const int BRILHO_ABERTO   = 255;
-const int CANAL_LED    = 4;      // canais só são usados no pacote ESP32 2.x
+const int CANAL_LED    = 4;      // canais PWM fixos, em timers diferentes do servo
 const int CANAL_BUZZER = 6;
 const int FREQ_LED_HZ  = 5000;
 const int BITS_PWM     = 8;
 
-const bool RELE_ATIVO_ALTO = false;   // maioria dos módulos liga com nível baixo
+// PWM do servo: 50 Hz, 14 bits, pulso de 0,5 ms (0 graus) a 2,4 ms (180 graus)
+const int CANAL_SERVO  = 0;
+const int FREQ_SERVO_HZ = 50;
+const int BITS_SERVO   = 14;
+const int PULSO_MIN_US = 500;
+const int PULSO_MAX_US = 2400;
+
 const int  MODO_INTERRUPCAO = FALLING; // FALLING: botão apertado liga o pino ao GND (pull-up interno)
 
 const char *TOPICO_TB_TELEMETRIA = "v1/devices/me/telemetry";
@@ -137,7 +150,6 @@ char mapaTeclas[4][4] = {
 };
 Keypad teclado = Keypad(makeKeymap(mapaTeclas), pinosLinhas, pinosColunas, 4, 4);
 
-Servo servo;
 Preferences memoria;
 BluetoothSerial SerialBT;
 
@@ -181,12 +193,11 @@ void publicarTelemetria();
 void registrarEvento(const char *tipo, const char *origem, const char *resultado);
 
 // ===========================================================================
-// PWM: o nome das funções mudou entre as versões 2.x e 3.x do pacote ESP32,
-// então estas 3 funções escondem a diferença.
+// PWM
 // ===========================================================================
 void pwmIniciar(int pino, int canal, int freq, int bits) {
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
-  ledcAttach(pino, freq, bits);
+  ledcAttachChannel(pino, freq, bits, canal);   // canal fixo: não disputa o timer do servo
 #else
   ledcSetup(canal, freq, bits);
   ledcAttachPin(pino, canal);
@@ -207,6 +218,19 @@ void pwmTom(int pino, int canal, int freq) {      // freq = 0 desliga o som
 #else
   ledcWriteTone(canal, freq);
 #endif
+}
+
+// Servo comandado direto pelo PWM do ESP32 (50 Hz)
+void servoIniciar() {
+  pwmIniciar(PIN_SERVO, CANAL_SERVO, FREQ_SERVO_HZ, BITS_SERVO);
+}
+
+// converte o ângulo (0 a 180) na largura do pulso e depois no valor do PWM
+void servoAngulo(int angulo) {
+  long pulsoUs = PULSO_MIN_US + (long)(PULSO_MAX_US - PULSO_MIN_US) * angulo / 180;
+  long periodoUs = 1000000L / FREQ_SERVO_HZ;
+  long valorPwm = pulsoUs * (1L << BITS_SERVO) / periodoUs;
+  pwmEscrever(PIN_SERVO, CANAL_SERVO, valorPwm);
 }
 
 // ===========================================================================
@@ -263,12 +287,12 @@ void IRAM_ATTR aoInclinar() {
 // ATUADORES
 // ===========================================================================
 void aplicarTrava() {
-  servo.write(travaAberta ? ANGULO_DESTRANCADO : ANGULO_TRANCADO);
+  servoAngulo(travaAberta ? ANGULO_DESTRANCADO : ANGULO_TRANCADO);
 }
 
 void ligarVentilacao(bool ligar) {
   ventilacaoLigada = ligar;
-  digitalWrite(PIN_RELE, (ligar == RELE_ATIVO_ALTO) ? HIGH : LOW);
+  digitalWrite(PIN_VENT, ligar ? HIGH : LOW);
 }
 
 void tocarBipe(int freq, int duracaoMs) {
@@ -292,8 +316,8 @@ void atualizarLed() {
 void atualizarBuzzer() {
   unsigned long t = millis();
   int freq = 0;
-  if (alarmeArrombamento)         freq = ((t / 250) % 2) ? 1000 : 1500;
-  else if (alarmeTemperatura)     freq = ((t % 1000) < 150) ? 800 : 0;
+  if (alarmeArrombamento)         freq = ((t / 250) % 2) ? FREQ_SIRENE_B : FREQ_SIRENE_A;
+  else if (alarmeTemperatura)     freq = ((t % 1000) < 150) ? FREQ_SUPERAQUECIMENTO : 0;
   else if ((long)(instanteFimBipe - t) > 0) freq = freqBipe;
 
   static int freqAnterior = -1;
@@ -374,8 +398,8 @@ void trancar(const char *origem) {
 
 // bipe de acerto (agudo) ou de erro (grave)
 void bipeResultadoSenha(int resultado) {
-  if (resultado == 0) tocarBipe(1800, 150);
-  else                tocarBipe(400, 300);
+  if (resultado == 0) tocarBipe(FREQ_ACERTO, 150);
+  else                tocarBipe(FREQ_ERRO, 300);
 }
 
 // alarme de temperatura com histerese para não ficar ligando e desligando
@@ -437,7 +461,7 @@ void tratarTeclado() {
   char tecla = teclado.getKey();        // não bloqueia: devolve 0 se nada foi apertado
   if (tecla) {
     instanteUltimaTecla = millis();
-    tocarBipe(2000, 40);
+    tocarBipe(FREQ_TECLA, 40);
 
     if (tecla >= '0' && tecla <= '9') {
       if (senhaDigitada.length() < TAMANHO_MAX_SENHA) senhaDigitada += tecla;
@@ -449,7 +473,7 @@ void tratarTeclado() {
         if (resultado == 0) destrancar("teclado");
         bipeResultadoSenha(resultado);
       } else {
-        tocarBipe(400, 300);
+        tocarBipe(FREQ_ERRO, 300);
       }
       senhaDigitada = "";
     } else if (tecla == 'D') {
@@ -627,15 +651,13 @@ void setup() {
   // entradas e saídas digitais
   pinMode(PIN_INCLINACAO, INPUT_PULLUP);
   attachInterrupt(digitalPinToInterrupt(PIN_INCLINACAO), aoInclinar, MODO_INTERRUPCAO);
-  digitalWrite(PIN_RELE, RELE_ATIVO_ALTO ? LOW : HIGH);    // começa desligado, sem pulso no boot
-  pinMode(PIN_RELE, OUTPUT);
+  digitalWrite(PIN_VENT, LOW);    // começa desligado, sem pulso no boot
+  pinMode(PIN_VENT, OUTPUT);
 
-  // saídas PWM
+  // saídas PWM: servo, LED e buzzer em canais diferentes
+  servoIniciar();
   pwmIniciar(PIN_LED, CANAL_LED, FREQ_LED_HZ, BITS_PWM);
   pwmIniciar(PIN_BUZZER, CANAL_BUZZER, 2000, BITS_PWM);
-  ESP32PWM::allocateTimer(0);
-  servo.setPeriodHertz(50);
-  servo.attach(PIN_SERVO, 500, 2400);
 
   // senha guardada na flash (ou a padrão, se nunca foi trocada)
   memoria.begin("acesso", false);
