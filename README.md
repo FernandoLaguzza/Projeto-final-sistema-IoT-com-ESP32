@@ -4,6 +4,8 @@ Projeto final da disciplina **Sistemas Embarcados e Prototipação** (Prof. Emma
 
 **Alunos:** Fernando Laguzza e José Filipe
 
+**Link do vídeo:** https://youtu.be/zvqCMeRJh48
+
 ---
 
 ## 1. Descrição do projeto
